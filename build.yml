@@ -1,0 +1,1408 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/dev/gamebot app/src/main/res/values app/src/main/res/xml
+          echo "org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" > gradle.properties
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GameBot"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "dev.gamebot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "dev.gamebot"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+
+              // Один и тот же ключ для каждой сборки: новая версия ставится поверх старой
+              // без удаления приложения и без потери настроек.
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("debug.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".GameWatcherService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+                  <service
+                      android:name=".ScreenCaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">GameBot</string>
+              <string name="accessibility_description">GameBot определяет, какая игра открыта, показывает плавающее окно и выполняет нажатия только в тех играх, которые вы разрешили.</string>
+          </resources>
+          EOF_FILE
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:description="@string/accessibility_description"
+              android:notificationTimeout="50" />
+          EOF_FILE
+          cat > app/src/main/java/dev/gamebot/Prefs.kt <<'EOF_FILE'
+          package dev.gamebot
+
+          import android.content.Context
+          import android.content.SharedPreferences
+
+          /** Настройки цели для одной игры. */
+          data class GameCfg(
+              val r: Int = 255,
+              val g: Int = 0,
+              val b: Int = 0,
+              val tol: Int = 40,             // допуск по цвету (0-255)
+              val pick: String = "largest",  // largest | center
+              val cooldownMs: Long = 350,    // пауза между нажатиями
+              val minArea: Int = 150,        // минимальный размер цели, px
+              val block: Int = 8,            // шаг сетки поиска, px
+          )
+
+          /** Список разрешённых игр и настройки каждой. Хранится на телефоне. */
+          object Prefs {
+              private var sp: SharedPreferences? = null
+
+              @Volatile
+              var allowed: Set<String> = emptySet()
+                  private set
+
+              fun init(ctx: Context) {
+                  if (sp != null) return
+                  val s = ctx.applicationContext.getSharedPreferences("gamebot", Context.MODE_PRIVATE)
+                  sp = s
+                  allowed = HashSet(s.getStringSet("allowed", emptySet()) ?: emptySet())
+              }
+
+              fun setAllowed(pkg: String, on: Boolean) {
+                  val n = HashSet(allowed)
+                  if (on) n.add(pkg) else n.remove(pkg)
+                  allowed = n
+                  sp?.edit()?.putStringSet("allowed", HashSet(n))?.apply()
+              }
+
+              fun cfg(pkg: String): GameCfg {
+                  val s = sp?.getString("cfg_$pkg", null) ?: return GameCfg()
+                  return try {
+                      val p = s.split(",")
+                      GameCfg(
+                          r = p[0].toInt(), g = p[1].toInt(), b = p[2].toInt(),
+                          tol = p[3].toInt(), pick = p[4], cooldownMs = p[5].toLong(),
+                      )
+                  } catch (e: Exception) {
+                      GameCfg()
+                  }
+              }
+
+              fun saveCfg(pkg: String, c: GameCfg) {
+                  sp?.edit()?.putString("cfg_$pkg", "${c.r},${c.g},${c.b},${c.tol},${c.pick},${c.cooldownMs}")?.apply()
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/dev/gamebot/Bot.kt <<'EOF_FILE'
+          package dev.gamebot
+
+          import android.content.Context
+          import android.graphics.Rect
+          import android.os.Handler
+          import android.os.Looper
+          import java.nio.ByteBuffer
+          import java.util.Arrays
+          import kotlin.math.abs
+          import kotlin.math.max
+
+          /**
+           * Общее состояние и "мозг" бота.
+           * Сейчас мозг простой: ищет на экране пятна нужного цвета и нажимает на них.
+           * Следующие шаги: нейросеть-детектор и ИИ, который понимает обычный текст.
+           */
+          object Bot {
+              private const val HELP = """Команды:
+          • старт / стоп
+          • цвет красный  |  цвет 255 0 0  |  цвет #ff0000
+          • допуск 40  (0–120, больше = шире подбор цвета)
+          • цель крупная | центр
+          • интервал 350  (пауза между нажатиями, мс)
+          • статус
+
+          Бот нажимает на пятна выбранного цвета. Понимание обычных фраз добавим следующим шагом."""
+
+              private val main = Handler(Looper.getMainLooper())
+              private var app: Context? = null
+
+              @Volatile var currentPkg: String? = null
+              @Volatile var armed = false
+              @Volatile var visionOn = false
+              @Volatile var overlayRect: Rect? = null
+              @Volatile var cfg = GameCfg()
+              @Volatile var goal = ""
+
+              var onLog: ((String) -> Unit)? = null
+              var onStatus: ((String) -> Unit)? = null
+              var onGameOpened: (() -> Unit)? = null
+
+              // буферы анализа кадра (используются только в потоке захвата)
+              private var mask = BooleanArray(0)
+              private var seen = BooleanArray(0)
+              private var queue = IntArray(0)
+              private var frames = 0
+              private var lastStat = System.nanoTime()
+              private var lastAction = 0L
+              private var procMs = 0.0
+              private var lastTargets = 0
+
+              private val colors = mapOf(
+                  "красн" to intArrayOf(255, 0, 0),
+                  "зелен" to intArrayOf(0, 255, 0),
+                  "зелён" to intArrayOf(0, 255, 0),
+                  "син" to intArrayOf(0, 0, 255),
+                  "голуб" to intArrayOf(0, 255, 255),
+                  "жёлт" to intArrayOf(255, 255, 0),
+                  "желт" to intArrayOf(255, 255, 0),
+                  "оранж" to intArrayOf(255, 165, 0),
+                  "фиолет" to intArrayOf(160, 32, 240),
+                  "розов" to intArrayOf(255, 105, 180),
+                  "бел" to intArrayOf(255, 255, 255),
+              )
+
+              fun init(ctx: Context) {
+                  app = ctx.applicationContext
+                  Prefs.init(ctx)
+              }
+
+              fun say(msg: String) {
+                  main.post { onLog?.invoke(msg) }
+              }
+
+              private fun status(msg: String) {
+                  main.post { onStatus?.invoke(msg) }
+              }
+
+              fun isGameActive(): Boolean {
+                  val p = currentPkg ?: return false
+                  return p in Prefs.allowed
+              }
+
+              private fun gameName(pkg: String): String {
+                  return try {
+                      val pm = app!!.packageManager
+                      pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+                  } catch (e: Exception) {
+                      pkg
+                  }
+              }
+
+              /** Служба доступности сообщила, что на экране другое приложение. */
+              fun onForeground(pkg: String) {
+                  if (pkg == currentPkg) return
+                  val wasGame = isGameActive()
+                  currentPkg = pkg
+                  armed = false
+                  if (pkg in Prefs.allowed) {
+                      cfg = Prefs.cfg(pkg)
+                      say("Вижу игру «${gameName(pkg)}». Что мне делать?\n(старт · стоп · цвет · допуск · цель · интервал · помощь)")
+                      main.post { onGameOpened?.invoke() }
+                  } else {
+                      if (wasGame) say("Игра закрыта — пауза.")
+                      status("Пауза: открыта не разрешённая игра")
+                  }
+              }
+
+              fun start() {
+                  if (!isGameActive()) { say("Сначала открой игру из списка разрешённых."); return }
+                  if (!visionOn) { say("Зрение выключено. Открой GameBot и нажми «Включить зрение»."); return }
+                  if (GameWatcherService.instance == null) { say("Служба доступности не работает."); return }
+                  armed = true
+                  say("▶ Играю. Кнопка ■ останавливает меня сразу.")
+              }
+
+              fun stop() {
+                  say(if (armed) "■ Остановлено." else "Я и так стою.")
+                  armed = false
+              }
+
+              private fun update(c: GameCfg) {
+                  cfg = c
+                  currentPkg?.let { Prefs.saveCfg(it, c) }
+              }
+
+              /** Текст игрока из чата. */
+              fun handleUserText(raw: String) {
+                  val t = raw.trim().lowercase()
+                  val inGame = isGameActive()
+                  when {
+                      t in listOf("старт", "start", "go", "играй", "начинай", "поехали") -> start()
+                      t in listOf("стоп", "stop", "хватит", "остановись", "пауза") -> stop()
+                      t == "помощь" || t == "help" || t == "?" -> say(HELP)
+                      t == "статус" -> say(statusText())
+                      t.startsWith("цвет") || t.startsWith("color") -> {
+                          val c = parseColor(t)
+                          if (!inGame) say("Открой игру, потом задай цвет.")
+                          else if (c == null) say("Не понял цвет. Примеры: «цвет красный», «цвет 255 0 0», «цвет #ff0000».")
+                          else {
+                              update(cfg.copy(r = c[0], g = c[1], b = c[2]))
+                              say("Цвет цели: ${c[0]}, ${c[1]}, ${c[2]}")
+                          }
+                      }
+                      t.startsWith("допуск") -> {
+                          val n = Regex("\\d+").find(t)?.value?.toIntOrNull()
+                          if (!inGame) say("Открой игру, потом задай допуск.")
+                          else if (n == null) say("Напиши число, например «допуск 40».")
+                          else {
+                              update(cfg.copy(tol = n.coerceIn(0, 120)))
+                              say("Допуск: ${cfg.tol}")
+                          }
+                      }
+                      t.startsWith("интервал") -> {
+                          val n = Regex("\\d+").find(t)?.value?.toLongOrNull()
+                          if (!inGame) say("Открой игру, потом задай интервал.")
+                          else if (n == null) say("Напиши число в мс, например «интервал 350».")
+                          else {
+                              update(cfg.copy(cooldownMs = n.coerceIn(30L, 5000L)))
+                              say("Интервал: ${cfg.cooldownMs} мс")
+                          }
+                      }
+                      t.startsWith("цель") -> {
+                          if (!inGame) say("Открой игру, потом выбери цель.")
+                          else if (t.contains("центр") || t.contains("ближ")) {
+                              update(cfg.copy(pick = "center"))
+                              say("Буду бить цель, ближайшую к центру экрана.")
+                          } else {
+                              update(cfg.copy(pick = "largest"))
+                              say("Буду бить самую крупную цель.")
+                          }
+                      }
+                      else -> {
+                          goal = raw
+                          say("Записал задачу: «$raw».\nСвободный текст я пока не понимаю — это сделает ИИ на следующем шаге. Сейчас доступны команды, напиши «помощь».")
+                      }
+                  }
+              }
+
+              private fun statusText(): String {
+                  val p = currentPkg
+                  if (p == null || p !in Prefs.allowed) return "Разрешённая игра не открыта."
+                  val c = cfg
+                  val mode = if (armed) "играю" else "жду"
+                  val pick = if (c.pick == "center") "ближняя к центру" else "самая крупная"
+                  val vision = if (visionOn) "вкл" else "выкл"
+                  return "Игра: ${gameName(p)}\nРежим: $mode\nЦвет цели: ${c.r}, ${c.g}, ${c.b} (допуск ${c.tol})\nВыбор цели: $pick\nИнтервал: ${c.cooldownMs} мс\nЗрение: $vision"
+              }
+
+              private fun parseColor(t: String): IntArray? {
+                  Regex("#([0-9a-f]{6})").find(t)?.let {
+                      val v = it.groupValues[1].toInt(16)
+                      return intArrayOf((v shr 16) and 255, (v shr 8) and 255, v and 255)
+                  }
+                  val nums = Regex("\\d+").findAll(t).map { it.value.toInt() }.toList()
+                  if (nums.size >= 3 && nums.take(3).all { it in 0..255 }) return intArrayOf(nums[0], nums[1], nums[2])
+                  for ((name, rgb) in colors) if (t.contains(name)) return rgb
+                  return null
+              }
+
+              // ------------------------------------------------------------ зрение + руки
+
+              /** Вызывается для каждого кадра экрана (поток захвата). */
+              fun onFrame(buf: ByteBuffer, w: Int, h: Int, rowStride: Int, pixStride: Int) {
+                  frames++
+                  val active = isGameActive()
+                  if (!active && armed) armed = false
+                  if (active && armed) analyze(buf, w, h, rowStride, pixStride)
+                  val now = System.nanoTime()
+                  if (now - lastStat >= 1_000_000_000L) {
+                      val fps = frames * 1e9 / (now - lastStat)
+                      frames = 0
+                      lastStat = now
+                      if (active) {
+                          status("%s · %.0f к/с · %.1f мс · целей: %d".format(if (armed) "ИГРАЮ" else "жду", fps, procMs, lastTargets))
+                      }
+                  }
+              }
+
+              private fun analyze(buf: ByteBuffer, w: Int, h: Int, rs: Int, ps: Int) {
+                  val t0 = System.nanoTime()
+                  val c = cfg
+                  val bl = c.block
+                  val gw = w / bl
+                  val gh = h / bl
+                  if (gw < 2 || gh < 2) return
+                  val n = gw * gh
+                  if (mask.size != n) {
+                      mask = BooleanArray(n)
+                      seen = BooleanArray(n)
+                      queue = IntArray(n)
+                  } else {
+                      Arrays.fill(mask, false)
+                      Arrays.fill(seen, false)
+                  }
+                  val ov = overlayRect
+                  for (gy in 0 until gh) {
+                      val py = gy * bl + bl / 2
+                      val rowOff = py * rs
+                      for (gx in 0 until gw) {
+                          val px = gx * bl + bl / 2
+                          if (ov != null && ov.contains(px, py)) continue
+                          val o = rowOff + px * ps
+                          val r = buf.get(o).toInt() and 0xFF
+                          val g = buf.get(o + 1).toInt() and 0xFF
+                          val b = buf.get(o + 2).toInt() and 0xFF
+                          if (abs(r - c.r) <= c.tol && abs(g - c.g) <= c.tol && abs(b - c.b) <= c.tol) {
+                              mask[gy * gw + gx] = true
+                          }
+                      }
+                  }
+
+                  val minCells = max(1, c.minArea / (bl * bl))
+                  val cx0 = w / 2.0
+                  val cy0 = h / 2.0
+                  var found = 0
+                  var bestScore = -Double.MAX_VALUE
+                  var bestX = 0.0
+                  var bestY = 0.0
+                  for (i in 0 until n) {
+                      if (!mask[i] || seen[i]) continue
+                      var head = 0
+                      var tail = 0
+                      queue[tail++] = i
+                      seen[i] = true
+                      var sx = 0L
+                      var sy = 0L
+                      while (head < tail) {
+                          val cur = queue[head++]
+                          val x = cur % gw
+                          val y = cur / gw
+                          sx += x
+                          sy += y
+                          if (x > 0 && mask[cur - 1] && !seen[cur - 1]) { seen[cur - 1] = true; queue[tail++] = cur - 1 }
+                          if (x < gw - 1 && mask[cur + 1] && !seen[cur + 1]) { seen[cur + 1] = true; queue[tail++] = cur + 1 }
+                          if (y > 0 && mask[cur - gw] && !seen[cur - gw]) { seen[cur - gw] = true; queue[tail++] = cur - gw }
+                          if (y < gh - 1 && mask[cur + gw] && !seen[cur + gw]) { seen[cur + gw] = true; queue[tail++] = cur + gw }
+                      }
+                      if (tail < minCells) continue
+                      found++
+                      val tx = (sx.toDouble() / tail + 0.5) * bl
+                      val ty = (sy.toDouble() / tail + 0.5) * bl
+                      val score = if (c.pick == "center") -((tx - cx0) * (tx - cx0) + (ty - cy0) * (ty - cy0)) else tail.toDouble()
+                      if (score > bestScore) {
+                          bestScore = score
+                          bestX = tx
+                          bestY = ty
+                      }
+                  }
+                  lastTargets = found
+
+                  val nowMs = System.currentTimeMillis()
+                  if (found > 0 && nowMs - lastAction >= c.cooldownMs) {
+                      val svc = GameWatcherService.instance
+                      if (svc == null) {
+                          armed = false
+                          say("Служба доступности отключена — остановился.")
+                          return
+                      }
+                      lastAction = nowMs
+                      svc.tap(bestX.toFloat(), bestY.toFloat())
+                  }
+                  val ms = (System.nanoTime() - t0) / 1e6
+                  procMs = procMs * 0.9 + ms * 0.1
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/dev/gamebot/Overlay.kt <<'EOF_FILE'
+          package dev.gamebot
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          /**
+           * Плавающее окно бота: кружок с роботом + красная кнопка СТОП,
+           * по нажатию раскрывается панель с чатом и кнопками.
+           * Это окно службы доступности, поэтому отдельное разрешение "поверх других окон" не нужно.
+           */
+          class Overlay(private val ctx: Context) {
+              private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+              private val handler = Handler(Looper.getMainLooper())
+              private val lines = ArrayDeque<String>()
+
+              private lateinit var root: LinearLayout
+              private lateinit var panel: LinearLayout
+              private lateinit var logView: TextView
+              private lateinit var scroll: ScrollView
+              private lateinit var statusView: TextView
+              private lateinit var input: EditText
+              private lateinit var params: WindowManager.LayoutParams
+              private var added = false
+
+              private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
+
+              private fun bg(color: Int, radiusDp: Int = 0, oval: Boolean = false): GradientDrawable {
+                  val d = GradientDrawable()
+                  if (oval) d.shape = GradientDrawable.OVAL else d.cornerRadius = dp(radiusDp).toFloat()
+                  d.setColor(color)
+                  return d
+              }
+
+              fun show() {
+                  if (added) return
+                  buildViews()
+                  params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT,
+                  )
+                  params.gravity = Gravity.TOP or Gravity.START
+                  params.x = dp(8)
+                  params.y = dp(120)
+                  wm.addView(root, params)
+                  added = true
+                  root.viewTreeObserver.addOnGlobalLayoutListener { updateRect() }
+                  refreshLog()
+              }
+
+              fun hide() {
+                  if (!added) return
+                  try {
+                      wm.removeView(root)
+                  } catch (e: Exception) {
+                  }
+                  added = false
+                  Bot.overlayRect = null
+              }
+
+              private fun updateRect() {
+                  if (!added) return
+                  val loc = IntArray(2)
+                  root.getLocationOnScreen(loc)
+                  val pad = dp(6)
+                  Bot.overlayRect = Rect(loc[0] - pad, loc[1] - pad, loc[0] + root.width + pad, loc[1] + root.height + pad)
+              }
+
+              private fun buildViews() {
+                  val bubble = TextView(ctx)
+                  bubble.text = "🤖"
+                  bubble.textSize = 24f
+                  bubble.gravity = Gravity.CENTER
+                  bubble.background = bg(0xE6222B3A.toInt(), oval = true)
+                  bubble.layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+
+                  val stop = TextView(ctx)
+                  stop.text = "■"
+                  stop.textSize = 18f
+                  stop.setTextColor(Color.WHITE)
+                  stop.gravity = Gravity.CENTER
+                  stop.background = bg(0xFFD32F2F.toInt(), oval = true)
+                  val stopLp = LinearLayout.LayoutParams(dp(40), dp(40))
+                  stopLp.leftMargin = dp(8)
+                  stop.layoutParams = stopLp
+                  stop.setOnClickListener { Bot.stop() }
+
+                  val top = LinearLayout(ctx)
+                  top.orientation = LinearLayout.HORIZONTAL
+                  top.gravity = Gravity.CENTER_VERTICAL
+                  top.addView(bubble)
+                  top.addView(stop)
+
+                  statusView = TextView(ctx)
+                  statusView.text = "GameBot"
+                  statusView.setTextColor(Color.WHITE)
+                  statusView.textSize = 13f
+                  statusView.setPadding(dp(4), dp(4), dp(4), dp(6))
+
+                  logView = TextView(ctx)
+                  logView.setTextColor(0xFFDDE3EA.toInt())
+                  logView.textSize = 13f
+                  logView.setPadding(dp(4), dp(4), dp(4), dp(4))
+
+                  scroll = ScrollView(ctx)
+                  scroll.addView(logView)
+                  scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(190))
+
+                  input = EditText(ctx)
+                  input.hint = "Напиши, что делать…"
+                  input.setHintTextColor(0xFF8A94A3.toInt())
+                  input.setTextColor(Color.WHITE)
+                  input.textSize = 14f
+                  input.isSingleLine = true
+                  input.imeOptions = EditorInfo.IME_ACTION_SEND
+                  input.background = bg(0xFF263040.toInt(), 8)
+                  input.setPadding(dp(10), dp(8), dp(10), dp(8))
+                  input.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  input.setOnTouchListener { _, ev ->
+                      if (ev.action == MotionEvent.ACTION_DOWN) focusable(true)
+                      false
+                  }
+                  input.setOnEditorActionListener { _, id, _ ->
+                      if (id == EditorInfo.IME_ACTION_SEND) {
+                          send()
+                          true
+                      } else {
+                          false
+                      }
+                  }
+
+                  val sendBtn = TextView(ctx)
+                  sendBtn.text = "➤"
+                  sendBtn.textSize = 20f
+                  sendBtn.setTextColor(Color.WHITE)
+                  sendBtn.gravity = Gravity.CENTER
+                  sendBtn.background = bg(0xFF2E7D32.toInt(), 8)
+                  val sendLp = LinearLayout.LayoutParams(dp(44), dp(40))
+                  sendLp.leftMargin = dp(6)
+                  sendBtn.layoutParams = sendLp
+                  sendBtn.setOnClickListener { send() }
+
+                  val inputRow = LinearLayout(ctx)
+                  inputRow.orientation = LinearLayout.HORIZONTAL
+                  inputRow.gravity = Gravity.CENTER_VERTICAL
+                  inputRow.addView(input)
+                  inputRow.addView(sendBtn)
+
+                  val startB = bigButton("СТАРТ", 0xFF2E7D32.toInt()) { Bot.start() }
+                  val stopB = bigButton("СТОП", 0xFFD32F2F.toInt()) { Bot.stop() }
+                  val btnRow = LinearLayout(ctx)
+                  btnRow.orientation = LinearLayout.HORIZONTAL
+                  btnRow.setPadding(0, dp(6), 0, 0)
+                  btnRow.addView(startB)
+                  btnRow.addView(stopB)
+
+                  val minimize = TextView(ctx)
+                  minimize.text = "— свернуть"
+                  minimize.textSize = 12f
+                  minimize.setTextColor(0xFF8A94A3.toInt())
+                  minimize.setPadding(dp(4), dp(8), dp(4), 0)
+                  minimize.setOnClickListener { collapse() }
+
+                  panel = LinearLayout(ctx)
+                  panel.orientation = LinearLayout.VERTICAL
+                  panel.background = bg(0xF0141A24.toInt(), 14)
+                  panel.setPadding(dp(10), dp(8), dp(10), dp(10))
+                  panel.visibility = View.GONE
+                  val panelLp = LinearLayout.LayoutParams(dp(300), ViewGroup.LayoutParams.WRAP_CONTENT)
+                  panelLp.topMargin = dp(6)
+                  panel.layoutParams = panelLp
+                  panel.addView(statusView)
+                  panel.addView(scroll)
+                  panel.addView(inputRow)
+                  panel.addView(btnRow)
+                  panel.addView(minimize)
+
+                  root = LinearLayout(ctx)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.addView(top)
+                  root.addView(panel)
+
+                  attachDrag(bubble) { if (panel.visibility == View.VISIBLE) collapse() else expand() }
+                  attachDrag(statusView) { }
+              }
+
+              private fun bigButton(label: String, color: Int, action: () -> Unit): TextView {
+                  val b = TextView(ctx)
+                  b.text = label
+                  b.textSize = 14f
+                  b.setTextColor(Color.WHITE)
+                  b.gravity = Gravity.CENTER
+                  b.background = bg(color, 8)
+                  val lp = LinearLayout.LayoutParams(0, dp(40), 1f)
+                  lp.leftMargin = dp(3)
+                  lp.rightMargin = dp(3)
+                  b.layoutParams = lp
+                  b.setOnClickListener { action() }
+                  return b
+              }
+
+              /** Перетаскивание окна за вид; короткое касание без движения = клик. */
+              private fun attachDrag(v: View, onClick: () -> Unit) {
+                  var downX = 0f
+                  var downY = 0f
+                  var startX = 0
+                  var startY = 0
+                  var moved = false
+                  v.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = ev.rawX
+                              downY = ev.rawY
+                              startX = params.x
+                              startY = params.y
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = ev.rawX - downX
+                              val dy = ev.rawY - downY
+                              if (abs(dx) > dp(8) || abs(dy) > dp(8)) moved = true
+                              if (moved) {
+                                  params.x = startX + dx.toInt()
+                                  params.y = startY + dy.toInt()
+                                  wm.updateViewLayout(root, params)
+                              }
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) onClick()
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+              }
+
+              fun expand() {
+                  if (!added) return
+                  panel.visibility = View.VISIBLE
+                  wm.updateViewLayout(root, params)
+              }
+
+              fun collapse() {
+                  if (!added) return
+                  hideIme()
+                  focusable(false)
+                  panel.visibility = View.GONE
+                  wm.updateViewLayout(root, params)
+              }
+
+              /** Окно по умолчанию не забирает фокус у игры; фокус нужен только чтобы напечатать текст. */
+              private fun focusable(on: Boolean) {
+                  if (!added) return
+                  val f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                  params.flags = if (on) params.flags and f.inv() else params.flags or f
+                  wm.updateViewLayout(root, params)
+                  if (on) {
+                      handler.postDelayed({
+                          input.requestFocus()
+                          imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                      }, 150)
+                  }
+              }
+
+              private fun hideIme() {
+                  imm.hideSoftInputFromWindow(input.windowToken, 0)
+              }
+
+              private fun send() {
+                  val text = input.text.toString().trim()
+                  if (text.isEmpty()) return
+                  input.setText("")
+                  log("Ты: $text")
+                  hideIme()
+                  focusable(false)
+                  Bot.handleUserText(text)
+              }
+
+              fun log(msg: String) {
+                  lines.addLast(msg)
+                  while (lines.size > 60) lines.removeFirst()
+                  refreshLog()
+              }
+
+              private fun refreshLog() {
+                  if (!added) return
+                  logView.text = lines.joinToString("\n\n")
+                  scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+              }
+
+              fun setStatus(s: String) {
+                  if (added) statusView.text = s
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/dev/gamebot/GameWatcherService.kt <<'EOF_FILE'
+          package dev.gamebot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Path
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.inputmethod.InputMethodManager
+
+          /**
+           * Служба доступности: знает, какая игра открыта, держит плавающее окно
+           * и выполняет нажатия/свайпы по экрану.
+           */
+          class GameWatcherService : AccessibilityService() {
+              companion object {
+                  @Volatile
+                  var instance: GameWatcherService? = null
+              }
+
+              private var overlay: Overlay? = null
+              private var ignored: Set<String> = emptySet()
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+                  Bot.init(this)
+                  ignored = computeIgnored()
+                  overlay?.hide()
+                  val o = Overlay(this)
+                  overlay = o
+                  Bot.onLog = { o.log(it) }
+                  Bot.onStatus = { o.setStatus(it) }
+                  Bot.onGameOpened = { o.expand() }
+                  o.show()
+                  Bot.say("GameBot готов. Открой игру из списка разрешённых.")
+              }
+
+              /** Системные окна и клавиатуры не считаются "сменой игры". */
+              private fun computeIgnored(): Set<String> {
+                  val s = HashSet<String>()
+                  s.add("com.android.systemui")
+                  s.add("android")
+                  try {
+                      val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                      for (i in imm.enabledInputMethodList) s.add(i.packageName)
+                  } catch (e: Exception) {
+                  }
+                  return s
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = event.packageName?.toString() ?: return
+                  if (pkg in ignored) return
+                  // Плавающее окно бота тоже принадлежит нашему пакету: считаем только экран приложения GameBot.
+                  if (pkg == packageName && event.className?.toString() != MainActivity::class.java.name) return
+                  Bot.onForeground(pkg)
+              }
+
+              override fun onInterrupt() {}
+
+              fun tap(x: Float, y: Float, durationMs: Long = 40): Boolean {
+                  val p = Path()
+                  p.moveTo(x.coerceAtLeast(1f), y.coerceAtLeast(1f))
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, durationMs))
+                      .build()
+                  return dispatchGesture(g, null, null)
+              }
+
+              fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 200): Boolean {
+                  val p = Path()
+                  p.moveTo(x1.coerceAtLeast(1f), y1.coerceAtLeast(1f))
+                  p.lineTo(x2.coerceAtLeast(1f), y2.coerceAtLeast(1f))
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, durationMs))
+                      .build()
+                  return dispatchGesture(g, null, null)
+              }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  Bot.armed = false
+                  overlay?.hide()
+                  overlay = null
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/dev/gamebot/ScreenCaptureService.kt <<'EOF_FILE'
+          package dev.gamebot
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+
+          /** "Глаза" бота: записывает экран (с твоего разрешения) и отдаёт каждый кадр в Bot. */
+          class ScreenCaptureService : Service() {
+              companion object {
+                  const val EXTRA_CODE = "code"
+                  const val EXTRA_DATA = "data"
+                  private const val CHANNEL = "vision"
+                  private const val NOTIF_ID = 7
+
+                  fun start(ctx: Context, code: Int, data: Intent) {
+                      val i = Intent(ctx, ScreenCaptureService::class.java)
+                          .putExtra(EXTRA_CODE, code)
+                          .putExtra(EXTRA_DATA, data)
+                      ctx.startForegroundService(i)
+                  }
+              }
+
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var display: VirtualDisplay? = null
+              private var thread: HandlerThread? = null
+              private var handler: Handler? = null
+              private var curW = 0
+              private var curH = 0
+              private var lastCheck = 0L
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startFg()
+                  val code = intent.getIntExtra(EXTRA_CODE, 0)
+                  val data = readData(intent)
+                  if (data == null || code == 0) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  teardown()
+                  val th = HandlerThread("vision")
+                  th.start()
+                  thread = th
+                  val hd = Handler(th.looper)
+                  handler = hd
+
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val p = mpm.getMediaProjection(code, data)
+                  projection = p
+                  p.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          if (projection === p) {
+                              Bot.visionOn = false
+                              Bot.armed = false
+                              stopSelf()
+                          }
+                      }
+                  }, hd)
+                  buildCapture()
+                  Bot.visionOn = true
+                  Bot.say("Зрение включено.")
+                  return START_NOT_STICKY
+              }
+
+              @Suppress("DEPRECATION")
+              private fun readData(i: Intent): Intent? =
+                  if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                  else i.getParcelableExtra(EXTRA_DATA)
+
+              private fun startFg() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(CHANNEL, "Зрение бота", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, CHANNEL)
+                      .setContentTitle("GameBot видит экран")
+                      .setContentText("Действует только в разрешённых играх")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(NOTIF_ID, n)
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun realSize(): Pair<Int, Int> {
+                  val dm = DisplayMetrics()
+                  (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
+                  return Pair(dm.widthPixels, dm.heightPixels)
+              }
+
+              private fun buildCapture() {
+                  val (w, h) = realSize()
+                  curW = w
+                  curH = h
+                  val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                  r.setOnImageAvailableListener({ rd -> onImage(rd) }, handler)
+                  reader = r
+                  display = projection?.createVirtualDisplay(
+                      "gamebot", w, h, resources.displayMetrics.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler,
+                  )
+              }
+
+              private fun onImage(rd: ImageReader) {
+                  val img = try {
+                      rd.acquireLatestImage()
+                  } catch (e: Exception) {
+                      null
+                  }
+                  if (img == null) return
+                  try {
+                      val p = img.planes[0]
+                      Bot.onFrame(p.buffer, img.width, img.height, p.rowStride, p.pixelStride)
+                  } finally {
+                      img.close()
+                  }
+                  // Игра могла повернуть экран: пересоздаём захват под новый размер.
+                  val now = System.currentTimeMillis()
+                  if (now - lastCheck > 700) {
+                      lastCheck = now
+                      val (w, h) = realSize()
+                      if (w != curW || h != curH) handler?.post { rebuild() }
+                  }
+              }
+
+              private fun rebuild() {
+                  display?.release()
+                  display = null
+                  reader?.close()
+                  reader = null
+                  buildCapture()
+              }
+
+              private fun teardown() {
+                  display?.release()
+                  display = null
+                  reader?.close()
+                  reader = null
+                  val p = projection
+                  projection = null
+                  try {
+                      p?.stop()
+                  } catch (e: Exception) {
+                  }
+                  thread?.quitSafely()
+                  thread = null
+                  handler = null
+              }
+
+              override fun onDestroy() {
+                  teardown()
+                  Bot.visionOn = false
+                  Bot.armed = false
+                  super.onDestroy()
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/dev/gamebot/MainActivity.kt <<'EOF_FILE'
+          package dev.gamebot
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.Drawable
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private val reqCapture = 1001
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var a11yText: TextView
+              private lateinit var visionText: TextView
+              private val adapter = AppAdapter()
+              private var all: List<AppItem> = emptyList()
+
+              data class AppItem(val pkg: String, val label: String, val icon: Drawable)
+
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      refreshStatus()
+                      ui.postDelayed(this, 1000)
+                  }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun tv(s: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false): TextView {
+                  val t = TextView(this)
+                  t.text = s
+                  t.textSize = size
+                  t.setTextColor(color)
+                  if (bold) t.setTypeface(null, Typeface.BOLD)
+                  t.setPadding(0, dp(6), 0, dp(2))
+                  return t
+              }
+
+              private fun btn(label: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = label
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Bot.init(this)
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 5)
+                  }
+
+                  val gray = 0xFF8A94A3.toInt()
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(0xFF0F141B.toInt())
+                  root.setPadding(dp(16), dp(32), dp(16), dp(8))
+
+                  root.addView(tv("GameBot", 24f, bold = true))
+                  root.addView(tv("Бот играет только в играх, отмеченных ниже. Остановка — красная кнопка ■ в плавающем окне.", 13f, gray))
+
+                  a11yText = tv("", 15f)
+                  root.addView(a11yText)
+                  root.addView(btn("Открыть настройки доступности") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  })
+                  root.addView(tv("Если пункт GameBot неактивен: Настройки → Приложения → GameBot → ⋮ → «Разрешить ограниченные настройки».", 12f, gray))
+
+                  visionText = tv("", 15f)
+                  root.addView(visionText)
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.addView(btn("Включить зрение") { enableVision() }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  row.addView(btn("Выключить") { stopService(Intent(this, ScreenCaptureService::class.java)) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(row)
+                  root.addView(tv("При запросе записи экрана выбери «Весь экран».", 12f, gray))
+
+                  root.addView(tv("Разрешённые игры", 16f, bold = true))
+                  val search = EditText(this)
+                  search.hint = "Поиск по названию"
+                  search.setHintTextColor(gray)
+                  search.setTextColor(Color.WHITE)
+                  search.isSingleLine = true
+                  search.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                      override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
+                          filter(s?.toString() ?: "")
+                      }
+                      override fun afterTextChanged(s: Editable?) {}
+                  })
+                  root.addView(search)
+
+                  val list = ListView(this)
+                  list.adapter = adapter
+                  list.divider = null
+                  root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                  setContentView(root)
+                  all = loadApps()
+                  adapter.items = all
+                  adapter.notifyDataSetChanged()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  ui.post(ticker)
+              }
+
+              override fun onPause() {
+                  ui.removeCallbacks(ticker)
+                  super.onPause()
+              }
+
+              private fun refreshStatus() {
+                  a11yText.text = if (GameWatcherService.instance != null) "Служба доступности: ✅ включена" else "Служба доступности: ❌ выключена"
+                  visionText.text = if (Bot.visionOn) "Зрение (запись экрана): ✅ включено" else "Зрение (запись экрана): ❌ выключено"
+              }
+
+              @Suppress("DEPRECATION")
+              private fun enableVision() {
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
+              }
+
+              @Suppress("DEPRECATION")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == reqCapture) {
+                      if (resultCode == RESULT_OK && data != null) {
+                          ScreenCaptureService.start(this, resultCode, data)
+                      } else {
+                          Toast.makeText(this, "Доступ к записи экрана не выдан", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun loadApps(): List<AppItem> {
+                  val pm = packageManager
+                  val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val pkgs = pm.queryIntentActivities(intent, 0).map { it.activityInfo.packageName }.distinct().filter { it != packageName }
+                  val items = ArrayList<AppItem>()
+                  for (pkg in pkgs) {
+                      try {
+                          val ai = pm.getApplicationInfo(pkg, 0)
+                          items.add(AppItem(pkg, pm.getApplicationLabel(ai).toString(), pm.getApplicationIcon(ai)))
+                      } catch (e: Exception) {
+                      }
+                  }
+                  return items.sortedWith(compareByDescending<AppItem> { it.pkg in Prefs.allowed }.thenBy { it.label.lowercase() })
+              }
+
+              private fun filter(q: String) {
+                  val s = q.trim().lowercase()
+                  adapter.items = if (s.isEmpty()) all else all.filter { it.label.lowercase().contains(s) || it.pkg.lowercase().contains(s) }
+                  adapter.notifyDataSetChanged()
+              }
+
+              private inner class AppAdapter : BaseAdapter() {
+                  var items: List<AppItem> = emptyList()
+
+                  override fun getCount() = items.size
+                  override fun getItem(position: Int): Any = items[position]
+                  override fun getItemId(position: Int) = position.toLong()
+
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val app = items[position]
+                      val row = LinearLayout(this@MainActivity)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      row.gravity = android.view.Gravity.CENTER_VERTICAL
+                      row.setPadding(dp(4), dp(8), dp(4), dp(8))
+
+                      val icon = ImageView(this@MainActivity)
+                      icon.setImageDrawable(app.icon)
+                      icon.layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+
+                      val names = LinearLayout(this@MainActivity)
+                      names.orientation = LinearLayout.VERTICAL
+                      val namesLp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                      namesLp.leftMargin = dp(12)
+                      names.layoutParams = namesLp
+                      names.addView(tv(app.label, 16f))
+                      names.addView(tv(app.pkg, 11f, 0xFF8A94A3.toInt()))
+
+                      val cb = CheckBox(this@MainActivity)
+                      cb.isChecked = app.pkg in Prefs.allowed
+                      cb.setOnCheckedChangeListener { _, on ->
+                          Prefs.setAllowed(app.pkg, on)
+                          if (!on && Bot.currentPkg == app.pkg) Bot.armed = false
+                      }
+                      row.setOnClickListener { cb.toggle() }
+
+                      row.addView(icon)
+                      row.addView(names)
+                      row.addView(cb)
+                      return row
+                  }
+              }
+          }
+          EOF_FILE
+          base64 -d > app/debug.keystore <<'EOF_FILE'
+          MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWt
+          MIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM
+          MCsEFK/8iKQXnWyz+hfuwRBnq2vcHoZtAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQB
+          KgQQsmiztSekhpjYaXkQn/1HxwSCBNDy+IXUyBqJQePHPh209NwA1lk2iHxMMm+Xqs4y43aAV8Hz
+          GXorcK1BhegbQq4q3knxoQ2B8CZMaKAvMOj3rigjQdE3EGhRPUlEyhd+azycSa25MWZ9T5WHJGLv
+          oQ1w6Q7prWkShGU45tX6RbufpoX8234eFIfeYHc35eP+pHY4VCXNk0liVjC3f5bLlxSxfN8UOpYK
+          +4cjU0s4G8KPWqW0xK/x26Yu73B1tUXYMUADuMHrFkWWBliiItrvW4WFp9RhbdIZYDWU7cIQmJO3
+          3RxL35zA84UPsE/q9wGmsobTQrp2eiQqZFCi+Q7/0L7nID6ag20/jLaXFLRrqQlm82fYpIclHPqJ
+          LN7YuiYUie1KjwGvtm6Vl3OvXXuMz+61NZBJ6uVa25ojT5S9rzMLK5U4F5bRBjkPbqGxzYhOD8vY
+          x2hce+D0b284B+zV45puLUFPHjEGzWvmKKqYVPgZbvCkQ8syDzVLQnogEfVIwfd2V8osZkoxC6ru
+          eHdZOlsyZzgytSuObeL60mCspb35+wNRzfH4X/cO/BKITlKGRbZGEdmNZ+yqxBK2V4v2n6e1bIBD
+          DUplUrA9r8TrK4/HEE0ZyTC2zwiUbKiAVwO7Gh981ZV0X4oPFISggd0pBwtVcpdgQ7Hi8OZihLqU
+          Ij2uNMR+nIFd8iY5vpo3xPK4Zi71bRStD+V6FVZRlhJ6iXx1TUQde7lOcqIj5ZozP3NedqVvSHAI
+          IFhg2NJJ6t9fFf/Ip79C8nONUuPepurHjzFS66fvaQc7CSoS0YeJbu8n9/EgyD3Jn2eOoTjWSANM
+          xyqOz7uJqSxpq411c87JZsKuiN/mmKwykMW5WeZSgrqmlPbzij9DYjRAzfccz9VIRCYoHwsqgzXJ
+          ALHB3tEHvov3o7Rc2iYG7F+H7HSgWPES8lqwIhMrqGfQL6nXpqFJC3qg2rSEJnM63lR0xAkg4ham
+          UvGFIiB3VUBAS7ErJ8hRO6Fo/tdEXZug755HDSlE1dr6mezGVc7HvIbxG2sMU7WiuQpBjO49wlff
+          IMAwV56mFDf9k0Gqa8Tmpzw4zjojYzwtlw5BvnhG5AowzKlwQWamJi0AC2+o1OMqD63qjlnmpSpD
+          P0f6viqz2s97nquWPrgED3IfYv9zf+gXkJxPpiH1IGCF4OGxQwZCOJ+eBltuQrfW5ovQH/zkSPJW
+          tm1KbVZxi5s7Vzp6VB3nshvo8O/C62gAXHIwXxdq7f3CSGEmO/in4DK7J5w3XspzOz1Q2CSkPixa
+          bEgQ7RpFFy0XzU7fYSQPdeJwSyB48XI+I9t3eJcp6aPzL05bDJsO8XEwrM4GK23PGB2/giYmJvjQ
+          AdFm3NKIirrE/Wqayp2U8h3/pDvumfk+UbQgq9elN++HC/hPjIYo+xu9UTXyV5hCZCZvFLmN9BdU
+          3pYKopS8s5svD/+hNfRdSn7ZL/xvW6cgpOG1gsNHG4iDvdIl9wm/6hRDyVMD6CrDw2bpudGeIT0M
+          onD3D/frcNkwu5wwKswq67KV7b8KRc2W4Kxr2VaFWtMf57u/vwz/m0SnqVVF2C7l5Y1q4LiyOkR8
+          +apsJ+G8lCs522SMs5GwMKjHh7P/Hq/dm1UhtZnivt2KT6qS62f0x08bJWe956nTnb1R22O88p/t
+          mzFSMC0GCSqGSIb3DQEJFDEgHh4AYQBuAGQAcgBvAGkAZABkAGUAYgB1AGcAawBlAHkwIQYJKoZI
+          hvcNAQkVMRQEElRpbWUgMTc5NjU5MzQ2OTc0OTCCBDEGCSqGSIb3DQEHBqCCBCIwggQeAgEAMIIE
+          FwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBR0Z0ShCBugQZ1OKcj0
+          I4dtf3OFZAICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEG/BIb0vaOe2Axa85sTE
+          lPeAggOgJwcWTQb1GHVKJWX9qWwPTBXRHOPi++3RA1ryqsLXLjpsSLPeMnmDcKX2PqZqQAY1UzKe
+          PqN5+ISIKbn9XfTp34ct06l7rkSSdl1dm+/cdbt/DSw+Y2LlbNsBp68lpqSGCauOmXGmioCOYFiK
+          dQbg2fuphFAP2wh6Xo307auR05jK/mqTGcx3lt4y8iUxdbzWRqQKga5/Pmp0ayxDECQ8cAhz901e
+          WLrMxakBHDGmHRn+YtYvuw6yecSDT8C2fol93w5RecEsjzaWcpOV8hnPCjydqcV845ztl038xw3y
+          VxslSCxDOtX3kYAilY56NGzNKdDCl4o0s3rgiEf01Og5OkPTpIOfKBHmSYXERgmADXboEasRB04f
+          H/UzyPrdp40yrKx/jf/FJ24TJLn2xemPH65bi5/ms7U9LdkSVh550djFliZCusojkdgZnv3Z5CI6
+          Q0gHQymwOSDQoGRnJsI/UVtMNdJmkgsKFWlk0YRGMzw4t9XJVUrIMJs+wnSgFl0OwlWhHmtrcxEi
+          nRbAYx5pHcJB1r4NC53soK8Qneg3GSnbVoUB5GPCfqunwhTPlSOzE8xVCFhLEpfPGCDq2CzfErNY
+          fFsQDIXz5yAcTkab2DmS6ywDAvpl3HKdZowmYjL2fWhsM+llokJ3PfgivkFc/1N4tfnRfOYrlEXg
+          033l2CKFs7Yqc7PzYTae6YdqyX0E14TQ5PWcr3gUoupLsqgNGzYbtDZwod+fxsYXOKxOe7fddsom
+          FLGFX+YcZV4Y2bWmPImT4lJFDTJkMSAE1skgq2bItABzmoUpmAWPamUT9WVjq1R88Jrm7BiJbxaE
+          u7BndWl3hmO1q6yoVRn0d9G+gL9g964YqLqQFh4t9X4ACBqrfBBwwhgHDcAiUrrQft9H0pk7RR2F
+          vKKMmnX0OCoeMMe/FuKKQhCctTOlptNoga+LjPqCM+74WaiKd/GVcwHpQ/vNqB9dcvcQJLdAhKKd
+          oQsI52TVQGudKElIY7Jpcfrst0wl3k/UdaIfQHPCcI3WJfddHLkVfYaNg8iKUCC2TeK1X+bpRHLf
+          LBd/hPR9CpZr1dtq4OiOo50W0fH+ONkRpSexkhvdydMMTPkPVOcpxl08xbKv4DtrE0nGSqb50pal
+          KTD00p2QJ/xODTj7Zyy4kdqEQjcvBJAtOXLPOFe8TYYnUfkUqpjAXetfADIUKqZFotp15j5MlaTb
+          NSgjQN2uGNoIU1MNWijPn7TM7G+awTBNMDEwDQYJYIZIAWUDBAIBBQAEII9FVp+mizMH3OG7ZfpO
+          BvkG1yw9Q0tJG+28SvD4OJ2QBBS9pFg1RpnB0uZuTtIzWlqYIeC4YQICJxA=
+          EOF_FILE
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameBot-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk GameBot.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest GameBot.apk \
+            --title "GameBot (последняя сборка)" \
+            --notes "Сборка из коммита ${GITHUB_SHA::7}" \
+            --target "$GITHUB_SHA"
